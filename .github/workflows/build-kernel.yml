@@ -58,7 +58,12 @@ jobs:
       - name: Checkout kernel source
         run: |
           set -euo pipefail
-          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_URL" kernel
+          # Nhánh release đã deprecated có thể bị xoá, nhưng tag *_r1 vẫn còn -> thử lần lượt
+          for ref in "$KERNEL_BRANCH" "${KERNEL_BRANCH}_r1" "${KERNEL_BRANCH}_r2"; do
+            if git clone --depth=1 -b "$ref" "$KERNEL_URL" kernel; then echo "Đã checkout: $ref"; break; fi
+            rm -rf kernel
+          done
+          test -f kernel/Makefile || { echo "::error::Không tìm thấy branch/tag nào"; exit 1; }
           make -C kernel kernelversion
           # Kiểm tra sublevel (mong đợi 5.10.236 với android12-5.10-2025-05)
 
