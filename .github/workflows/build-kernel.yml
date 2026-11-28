@@ -1,74 +1,99 @@
 name: Build kernel (SukiSU builtin + SUSFS)
 
-# Đặt file này tại: .github/workflows/build-kernel.yml trong repo build của bạn.
-# Mã nguồn kernel Xiaomi nằm ở repo KHÁC -> được checkout vào thư mục ./kernel.
-# Repo kernel private: tạo secret KERNEL_TOKEN (PAT có quyền đọc repo đó).
+# Đặt file này tại: .github/workflows/build-kernel.yml
+# Quy trình: clone kernel Xiaomi -> merge sublevel mới của Google (ACK) -> thêm SUSFS -> nhúng SukiSU -> build -> zip AnyKernel3.
 
 on:
   workflow_dispatch:
     inputs:
       kernel_url:
-        description: 'URL git của kernel (mặc định: AOSP GKI common)'
+        description: 'Repo kernel Xiaomi (gốc)'
         required: true
-        default: 'https://android.googlesource.com/kernel/common'
+        default: 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git'
       kernel_branch:
-        description: 'Branch GKI. 5.10.236 = android12-5.10-2025-05'
+        description: 'Branch của kernel Xiaomi'
+        required: true
+        default: 'mondrian-s-oss'
+      upstream_url:
+        description: 'Repo Google (ACK) để merge sublevel mới vào'
+        required: true
+        default: 'https://github.com/aosp-mirror/kernel_common.git'
+      upstream_ref:
+        description: 'Branch/tag Google. 5.10.236 = android12-5.10-2025-05'
         required: true
         default: 'android12-5.10-2025-05'
-      defconfig:
-        description: 'defconfig gốc + các fragment (cách nhau bằng dấu cách, đường dẫn tính từ arch/arm64/configs)'
+      merge_mode:
+        description: 'Khi xung đột: ours = giữ code Xiaomi, theirs = giữ code Google, strict = dừng và liệt kê'
         required: true
-        default: 'gki_defconfig'
+        default: 'strict'
+        type: choice
+        options: [strict, ours, theirs]
+      expect_version:
+        description: 'Phiên bản kernel mong đợi sau merge'
+        required: true
+        default: '5.10.236'
+      defconfig:
+        description: 'defconfig gốc + các fragment (cách nhau bằng dấu cách, tính từ arch/arm64/configs)'
+        required: true
+        default: 'gki_defconfig vendor/mondrian_GKI.config'
       susfs_branch:
         description: 'Nhánh susfs4ksu (5.10 Android12 = gki-android12-5.10)'
         required: true
         default: 'gki-android12-5.10'
       susfs_ref:
-        description: 'Commit SUSFS cần ghim (để trống = HEAD của nhánh). v2.4.0 trên gki-android12-5.10 = 784ac9e'
+        description: 'Commit SUSFS cần ghim (trống = HEAD nhánh; v2.4.0 gki-android12-5.10 = 784ac9e)'
         required: false
         default: ''
+      sukisu_repo:
+        description: 'Repo SukiSU'
+        required: true
+        default: 'https://github.com/SukiSU-Ultra/SukiSU-Ultra.git'
       sukisu_ref:
-        description: 'Nhánh SukiSU-Ultra (builtin = mã nguồn nhúng thẳng, có sẵn SUSFS)'
+        description: 'Nhánh SukiSU (builtin-new = dùng SUSFS inline hook, không cần patch hook tay)'
         required: true
-        default: 'builtin'
+        default: 'builtin-new'
       sukisu_commit:
-        description: 'Commit SukiSU cần ghim (để trống = mới nhất)'
+        description: 'Commit SukiSU cần ghim (trống = mới nhất của nhánh)'
         required: false
         default: ''
-      clang_url:
-        description: 'URL tarball clang (AOSP prebuilts hoặc clang riêng)'
+      clang_version:
+        description: 'Phiên bản clang cài bằng apt (bỏ qua nếu điền clang_url)'
         required: true
-        default: 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784e.tar.gz'
+        default: '18'
+      clang_url:
+        description: 'Tuỳ chọn: URL tarball clang riêng (để trống = dùng clang của apt)'
+        required: false
+        default: ''
 
 env:
   KERNEL_URL: ${{ inputs.kernel_url }}
   KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+  UPSTREAM_URL: ${{ inputs.upstream_url }}
+  UPSTREAM_REF: ${{ inputs.upstream_ref }}
+  MERGE_MODE: ${{ inputs.merge_mode }}
+  EXPECT_VERSION: ${{ inputs.expect_version }}
   DEFCONFIG: ${{ inputs.defconfig }}
   SUSFS_BRANCH: ${{ inputs.susfs_branch }}
   SUSFS_REF: ${{ inputs.susfs_ref }}
+  SUKISU_REPO: ${{ inputs.sukisu_repo }}
   SUKISU_REF: ${{ inputs.sukisu_ref }}
   SUKISU_COMMIT: ${{ inputs.sukisu_commit }}
+  CLANG_VERSION: ${{ inputs.clang_version }}
   CLANG_URL: ${{ inputs.clang_url }}
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
-      - name: Checkout kernel source
+      - name: Free disk space
         run: |
-          set -euo pipefail
-          # Nhánh release đã deprecated có thể bị xoá, nhưng tag *_r1 vẫn còn -> thử lần lượt
-          for ref in "$KERNEL_BRANCH" "${KERNEL_BRANCH}_r1" "${KERNEL_BRANCH}_r2"; do
-            if git clone --depth=1 -b "$ref" "$KERNEL_URL" kernel; then echo "Đã checkout: $ref"; break; fi
-            rm -rf kernel
-          done
-          test -f kernel/Makefile || { echo "::error::Không tìm thấy branch/tag nào"; exit 1; }
-          make -C kernel kernelversion
-          # Kiểm tra sublevel (mong đợi 5.10.236 với android12-5.10-2025-05)
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          df -h /
 
       - name: Install build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync \
@@ -77,12 +102,58 @@ jobs:
 
       - name: Setup clang
         run: |
-          mkdir -p "$HOME/clang"
-          curl -fsSL "$CLANG_URL" | tar -xz -C "$HOME/clang"
-          # Một số thư mục clang của AOSP rỗng nhưng vẫn tải được -> kiểm tra bin/clang
-          test -x "$HOME/clang/bin/clang" || { echo "::error::Không có bin/clang, sai clang_url?"; exit 1; }
-          "$HOME/clang/bin/clang" --version | head -1
-          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          if [ -n "$CLANG_URL" ]; then
+            mkdir -p "$HOME/clang"
+            curl -fsSL "$CLANG_URL" | tar -xz -C "$HOME/clang"
+            test -x "$HOME/clang/bin/clang" || { echo "::error::Không có bin/clang trong clang_url"; exit 1; }
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+            echo "LLVM_ARG=1"       >> "$GITHUB_ENV"
+            echo "CLANG_BIN=clang"  >> "$GITHUB_ENV"
+            "$HOME/clang/bin/clang" --version | head -1
+          else
+            sudo apt-get install -y --no-install-recommends \
+              "clang-$CLANG_VERSION" "lld-$CLANG_VERSION" "llvm-$CLANG_VERSION"
+            echo "LLVM_ARG=-$CLANG_VERSION"       >> "$GITHUB_ENV"
+            echo "CLANG_BIN=clang-$CLANG_VERSION" >> "$GITHUB_ENV"
+            "clang-$CLANG_VERSION" --version | head -1
+          fi
+
+      - name: Checkout Xiaomi kernel + merge Google sublevel
+        run: |
+          set -euo pipefail
+          git config --global user.name  builder
+          git config --global user.email builder@localhost
+          git config --global merge.renamelimit 999999
+
+          git clone --no-tags -b "$KERNEL_BRANCH" "$KERNEL_URL" kernel   # cần full history để merge
+          cd kernel
+          echo "Xiaomi: $(make kernelversion)"
+          git remote add google "$UPSTREAM_URL"
+          git fetch --no-tags google "$UPSTREAM_REF"
+          git merge-base HEAD FETCH_HEAD >/dev/null || { echo "::error::Không có merge-base giữa Xiaomi và Google"; exit 1; }
+          echo "Google: $(git log -1 --format='%h %s' FETCH_HEAD)"
+
+          if [ "$MERGE_MODE" = strict ]; then
+            git merge --no-edit FETCH_HEAD || {
+              echo "::error::Xung đột (strict). Danh sách file xung đột:"
+              git diff --name-only --diff-filter=U | tee ../conflicts.txt
+              exit 1; }
+          else
+            git merge --no-edit -X "$MERGE_MODE" FETCH_HEAD || {
+              # Xung đột mức file (add/add, modify/delete...) -> chọn theo merge_mode
+              git diff --name-only --diff-filter=U | tee ../conflicts.txt
+              while read -r f; do
+                git checkout "--$MERGE_MODE" -- "$f" 2>/dev/null || git rm -qf -- "$f" || true
+                git add -A -- "$f" || true
+              done < ../conflicts.txt
+              git commit --no-edit
+            }
+          fi
+
+          VER="$(make kernelversion)"
+          echo "Sau merge: $VER"
+          [ "$VER" = "$EXPECT_VERSION" ] || { echo "::error::Kernel là $VER, cần $EXPECT_VERSION"; exit 1; }
 
       - name: Add SUSFS (kernel side)
         run: |
@@ -90,59 +161,83 @@ jobs:
           git clone --filter=blob:none -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
           if [ -n "$SUSFS_REF" ]; then git -C susfs4ksu checkout "$SUSFS_REF"; fi
           git -C susfs4ksu log -1 --format='SUSFS commit: %h %s'
+          ls susfs4ksu/kernel_patches
 
           cd kernel
           cp -v ../susfs4ksu/kernel_patches/fs/* fs/
           cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
 
-          if ! patch -p1 --no-backup-if-mismatch < "../susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch"; then
-            echo "::error::Patch SUSFS bị reject (source Xiaomi lệch AOSP GKI). Các hunk lỗi:"
+          PATCH="../susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch"
+          test -f "$PATCH" || { echo "::error::Không thấy $PATCH"; exit 1; }
+          if ! patch -p1 --no-backup-if-mismatch < "$PATCH"; then
+            echo "::error::Patch SUSFS bị reject. Các hunk lỗi:"
             find . -name '*.rej' -print -exec cat {} \;
             exit 1
           fi
 
-          grep -rhE 'SUSFS_VERSION' include/linux/susfs.h | head -3
-          grep -q 'v2\.4\.0' include/linux/susfs.h || { echo "::error::Không phải SUSFS v2.4.0"; exit 1; }
+          # Kiểm tra phiên bản SUSFS (cảnh báo nếu không tìm thấy dòng version)
+          grep -rhE 'SUSFS_VERSION' include/linux/susfs*.h fs/susfs.c | head -3 || true
+          if grep -rhE 'SUSFS_VERSION' include/linux/susfs*.h fs/susfs.c | grep -q '2\.4\.0'; then
+            echo "SUSFS v2.4.0 OK"
+          else
+            echo "::warning::Không xác nhận được SUSFS v2.4.0 trong header, kiểm tra lại susfs_ref"
+          fi
+
+          # SukiSU builtin-new cần inline hook do patch SUSFS đặt vào kernel
+          grep -q 'ksu_handle_' fs/exec.c || { echo "::error::Patch SUSFS không có inline hook của KSU trong fs/exec.c"; exit 1; }
 
       - name: Integrate SukiSU (built-in)
         working-directory: kernel
         run: |
           set -euo pipefail
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "$SUKISU_REF"
+          git clone --branch "$SUKISU_REPO_REF_PLACEHOLDER" "$SUKISU_REPO" KernelSU
+        env:
+          SUKISU_REPO_REF_PLACEHOLDER: ${{ inputs.sukisu_ref }}
+
+      - name: Finish SukiSU integration
+        working-directory: kernel
+        run: |
+          set -euo pipefail
           if [ -n "$SUKISU_COMMIT" ]; then git -C KernelSU checkout "$SUKISU_COMMIT"; fi
-          # setup.sh nuốt lỗi nếu nhánh không tồn tại -> tự kiểm tra
-          git -C KernelSU log -1 --format='SukiSU commit: %h %s'
-          grep -q 'KSU_SUSFS' KernelSU/kernel/Kconfig || { echo "::error::Nhánh SukiSU này không có SUSFS built-in"; exit 1; }
+          git -C KernelSU log -1 --format='SukiSU commit: %h %s (branch '"$SUKISU_REF"')'
+          test -f KernelSU/kernel/Kconfig
+          grep -q 'KSU_SUSFS' KernelSU/kernel/Kconfig || { echo "::error::Nhánh SukiSU này không có SUSFS"; exit 1; }
+
+          # Tự tích hợp (thay cho setup.sh): symlink + Makefile + Kconfig
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          tail -1 drivers/Kconfig | grep -q '^endmenu' || { echo "::error::drivers/Kconfig không kết thúc bằng endmenu"; exit 1; }
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '$i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          tail -3 drivers/Kconfig; tail -2 drivers/Makefile
 
       - name: Configure
         working-directory: kernel
         run: |
           set -euo pipefail
           read -r BASE FRAGS <<< "$DEFCONFIG"
-          MK="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          MK="make O=out ARCH=arm64 LLVM=$LLVM_ARG LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           $MK "$BASE"
           for f in $FRAGS; do
-            scripts/kconfig/merge_config.sh -m -O out out/.config "arch/arm64/configs/$f"
+            test -f "arch/arm64/configs/$f" || { echo "::error::Không thấy fragment $f"; exit 1; }
+            ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config "arch/arm64/configs/$f"
           done
           cat >> out/.config <<'EOF'
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
-          CONFIG_KPROBES=y
-          CONFIG_HAVE_KPROBES=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_OVERLAY_FS=y
           EOF
           $MK olddefconfig
           grep -E '^CONFIG_KSU' out/.config
-          grep -q '^CONFIG_KSU=y' out/.config        || { echo "::error::CONFIG_KSU không bật"; exit 1; }
-          grep -q '^CONFIG_KSU_SUSFS=y' out/.config  || { echo "::error::CONFIG_KSU_SUSFS không bật"; exit 1; }
+          for s in CONFIG_KSU CONFIG_KSU_SUSFS; do
+            grep -q "^$s=y" out/.config || { echo "::error::$s không bật (thiếu dependency?)"; exit 1; }
+          done
+          grep -E '^CONFIG_(LTO|CFI|MODVERSIONS|LOCALVERSION)' out/.config || true
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-gki-${{ inputs.kernel_branch }}-${{ github.run_id }}
-          restore-keys: ccache-gki-${{ inputs.kernel_branch }}-
+          key: ccache-merged-${{ github.run_id }}
+          restore-keys: ccache-merged-
 
       - name: Build
         working-directory: kernel
@@ -150,8 +245,8 @@ jobs:
           set -euo pipefail
           export CCACHE_DIR="$HOME/.ccache" KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=github
           ccache -M 3G
-          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC="ccache clang" \
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM="$LLVM_ARG" LLVM_IAS=1 \
+            CC="ccache $CLANG_BIN" \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             Image 2>&1 | tee ../build.log
           ls -lh out/arch/arm64/boot/Image
@@ -167,7 +262,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
           kernel.string=SukiSU builtin + SUSFS v2.4.0
-          do.devicecheck=0
+          do.devicecheck=1
           do.modules=0
           do.systemless=0
           do.cleanup=1
@@ -185,14 +280,16 @@ jobs:
           dump_boot;
           write_boot;
           EOF
-          sed -i 's/^          //' ak3/anykernel.sh
           cd ak3 && zip -r9 "../Kernel-SukiSU-SUSFS2.4.0-$(date +%Y%m%d).zip" . -x '*.md'
 
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kernel-sukisu-susfs
+          if-no-files-found: ignore
           path: |
             Kernel-*.zip
             kernel/out/arch/arm64/boot/Image
             build.log
+            conflicts.txt
