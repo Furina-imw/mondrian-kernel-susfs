@@ -1,0 +1,193 @@
+name: Build kernel (SukiSU builtin + SUSFS)
+
+# Đặt file này tại: .github/workflows/build-kernel.yml trong repo build của bạn.
+# Mã nguồn kernel Xiaomi nằm ở repo KHÁC -> được checkout vào thư mục ./kernel.
+# Repo kernel private: tạo secret KERNEL_TOKEN (PAT có quyền đọc repo đó).
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_url:
+        description: 'URL git của kernel (mặc định: AOSP GKI common)'
+        required: true
+        default: 'https://android.googlesource.com/kernel/common'
+      kernel_branch:
+        description: 'Branch GKI. 5.10.236 = android12-5.10-2025-05'
+        required: true
+        default: 'android12-5.10-2025-05'
+      defconfig:
+        description: 'defconfig gốc + các fragment (cách nhau bằng dấu cách, đường dẫn tính từ arch/arm64/configs)'
+        required: true
+        default: 'gki_defconfig'
+      susfs_branch:
+        description: 'Nhánh susfs4ksu (5.10 Android12 = gki-android12-5.10)'
+        required: true
+        default: 'gki-android12-5.10'
+      susfs_ref:
+        description: 'Commit SUSFS cần ghim (để trống = HEAD của nhánh). v2.4.0 trên gki-android12-5.10 = 784ac9e'
+        required: false
+        default: ''
+      sukisu_ref:
+        description: 'Nhánh SukiSU-Ultra (builtin = mã nguồn nhúng thẳng, có sẵn SUSFS)'
+        required: true
+        default: 'builtin'
+      sukisu_commit:
+        description: 'Commit SukiSU cần ghim (để trống = mới nhất)'
+        required: false
+        default: ''
+      clang_url:
+        description: 'URL tarball clang (AOSP prebuilts hoặc clang riêng)'
+        required: true
+        default: 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784e.tar.gz'
+
+env:
+  KERNEL_URL: ${{ inputs.kernel_url }}
+  KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+  DEFCONFIG: ${{ inputs.defconfig }}
+  SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+  SUSFS_REF: ${{ inputs.susfs_ref }}
+  SUKISU_REF: ${{ inputs.sukisu_ref }}
+  SUKISU_COMMIT: ${{ inputs.sukisu_commit }}
+  CLANG_URL: ${{ inputs.clang_url }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout kernel source
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_URL" kernel
+          make -C kernel kernelversion
+          # Kiểm tra sublevel (mong đợi 5.10.236 với android12-5.10-2025-05)
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync \
+            python3 dwarves zip unzip xz-utils patch curl git \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Setup clang
+        run: |
+          mkdir -p "$HOME/clang"
+          curl -fsSL "$CLANG_URL" | tar -xz -C "$HOME/clang"
+          # Một số thư mục clang của AOSP rỗng nhưng vẫn tải được -> kiểm tra bin/clang
+          test -x "$HOME/clang/bin/clang" || { echo "::error::Không có bin/clang, sai clang_url?"; exit 1; }
+          "$HOME/clang/bin/clang" --version | head -1
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Add SUSFS (kernel side)
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          if [ -n "$SUSFS_REF" ]; then git -C susfs4ksu checkout "$SUSFS_REF"; fi
+          git -C susfs4ksu log -1 --format='SUSFS commit: %h %s'
+
+          cd kernel
+          cp -v ../susfs4ksu/kernel_patches/fs/* fs/
+          cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+
+          if ! patch -p1 --no-backup-if-mismatch < "../susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch"; then
+            echo "::error::Patch SUSFS bị reject (source Xiaomi lệch AOSP GKI). Các hunk lỗi:"
+            find . -name '*.rej' -print -exec cat {} \;
+            exit 1
+          fi
+
+          grep -rhE 'SUSFS_VERSION' include/linux/susfs.h | head -3
+          grep -q 'v2\.4\.0' include/linux/susfs.h || { echo "::error::Không phải SUSFS v2.4.0"; exit 1; }
+
+      - name: Integrate SukiSU (built-in)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "$SUKISU_REF"
+          if [ -n "$SUKISU_COMMIT" ]; then git -C KernelSU checkout "$SUKISU_COMMIT"; fi
+          # setup.sh nuốt lỗi nếu nhánh không tồn tại -> tự kiểm tra
+          git -C KernelSU log -1 --format='SukiSU commit: %h %s'
+          grep -q 'KSU_SUSFS' KernelSU/kernel/Kconfig || { echo "::error::Nhánh SukiSU này không có SUSFS built-in"; exit 1; }
+
+      - name: Configure
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          read -r BASE FRAGS <<< "$DEFCONFIG"
+          MK="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          $MK "$BASE"
+          for f in $FRAGS; do
+            scripts/kconfig/merge_config.sh -m -O out out/.config "arch/arm64/configs/$f"
+          done
+          cat >> out/.config <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_OVERLAY_FS=y
+          EOF
+          $MK olddefconfig
+          grep -E '^CONFIG_KSU' out/.config
+          grep -q '^CONFIG_KSU=y' out/.config        || { echo "::error::CONFIG_KSU không bật"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y' out/.config  || { echo "::error::CONFIG_KSU_SUSFS không bật"; exit 1; }
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-gki-${{ inputs.kernel_branch }}-${{ github.run_id }}
+          restore-keys: ccache-gki-${{ inputs.kernel_branch }}-
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.ccache" KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=github
+          ccache -M 3G
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image 2>&1 | tee ../build.log
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+
+      - name: Package (AnyKernel3)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/ramdisk ak3/modules ak3/patch
+          cp kernel/out/arch/arm64/boot/Image ak3/Image
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=SukiSU builtin + SUSFS v2.4.0
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=mondrian
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i 's/^          //' ak3/anykernel.sh
+          cd ak3 && zip -r9 "../Kernel-SukiSU-SUSFS2.4.0-$(date +%Y%m%d).zip" . -x '*.md'
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-sukisu-susfs
+          path: |
+            Kernel-*.zip
+            kernel/out/arch/arm64/boot/Image
+            build.log
