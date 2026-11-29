@@ -79,6 +79,10 @@ on:
         default: 'keep'
         type: choice
         options: [keep, none]
+      boot_partition_size:
+        description: 'Dung lượng phân vùng boot (byte) để pad boot.img + AVB footer. 201326592 = 192MB'
+        required: true
+        default: '201326592'
       clang_url:
         description: 'Tuỳ chọn: URL tarball clang riêng (để trống = dùng clang của apt)'
         required: false
@@ -104,6 +108,7 @@ env:
   CLANG_VERSION: ${{ inputs.clang_version || '18' }}
   BOOT_IMG_URL: ${{ inputs.boot_img_url }}
   CLANG_URL: ${{ inputs.clang_url }}
+  BOOT_PART_SIZE: ${{ inputs.boot_partition_size || '201326592' }}
   LTO_MODE: ${{ inputs.lto || 'keep' }}
   OS_VERSION: ${{ inputs.os_version || '16.0.0' }}
   OS_PATCH_LEVEL: ${{ inputs.os_patch_level || '2025-11' }}
@@ -614,6 +619,19 @@ jobs:
           PY
           python3 -I mkboot.py stock/boot.img kernel/out/arch/arm64/boot/Image boot-new.img
           ls -lh boot-new.img
+
+      - name: Pad boot.img to partition size + AVB footer
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          imgs=(boot-*.img)
+          [ ${#imgs[@]} -gt 0 ] || { echo "không có boot-*.img"; exit 0; }
+          git clone --depth=1 https://android.googlesource.com/platform/external/avb avb
+          for f in "${imgs[@]}"; do
+            python3 avb/avbtool.py add_hash_footer --image "$f" --partition_size "$BOOT_PART_SIZE" --partition_name boot
+            ls -l "$f"
+            [ "$(stat -c %s "$f")" = "$BOOT_PART_SIZE" ] || { echo "::error::$f không đúng $BOOT_PART_SIZE byte"; exit 1; }
+          done
 
       - name: Upload artifacts
         if: always()
