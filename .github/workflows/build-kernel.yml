@@ -73,6 +73,12 @@ on:
         description: 'os_patch_level ghi vào boot.img (YYYY-MM)'
         required: true
         default: '2025-11'
+      lto:
+        description: 'LTO: keep = giữ cấu hình gốc (tốn RAM), none = tắt LTO/CFI (link nhẹ, build chắc chắn xong)'
+        required: true
+        default: 'keep'
+        type: choice
+        options: [keep, none]
       clang_url:
         description: 'Tuỳ chọn: URL tarball clang riêng (để trống = dùng clang của apt)'
         required: false
@@ -98,6 +104,7 @@ env:
   CLANG_VERSION: ${{ inputs.clang_version || '18' }}
   BOOT_IMG_URL: ${{ inputs.boot_img_url }}
   CLANG_URL: ${{ inputs.clang_url }}
+  LTO_MODE: ${{ inputs.lto || 'keep' }}
   OS_VERSION: ${{ inputs.os_version || '16.0.0' }}
   OS_PATCH_LEVEL: ${{ inputs.os_patch_level || '2025-11' }}
 
@@ -114,7 +121,10 @@ jobs:
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
-          df -h /
+          # swap: link LTO vmlinux.o rất tốn RAM (runner 16GB bị OOM-kill)
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || echo "::warning::không tạo được swap"
+          free -h; df -h /
 
       - name: Install build dependencies
         run: |
@@ -477,6 +487,10 @@ jobs:
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           EOF
+          if [ "$LTO_MODE" = none ]; then
+            for c in LTO_CLANG_FULL LTO_CLANG_THIN CFI_CLANG SHADOW_CALL_STACK; do scripts/config --file out/.config -d $c || true; done
+            scripts/config --file out/.config -e LTO_NONE || true
+          fi
           $MK olddefconfig
           grep -E '^CONFIG_KSU' out/.config
           for s in CONFIG_KSU CONFIG_KSU_SUSFS; do
