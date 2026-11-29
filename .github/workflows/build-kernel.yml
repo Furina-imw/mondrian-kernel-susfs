@@ -134,6 +134,7 @@ jobs:
       - name: Install build dependencies
         run: |
           set -euo pipefail
+          echo 'Acquire::Retries "6"; Acquire::http::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/99retry >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync \
