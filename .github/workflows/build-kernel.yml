@@ -280,6 +280,11 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
+          # Tree Xiaomi/QC bọc CC bằng scripts/basic/cc-wrapper (biến warning thành lỗi, và làm CLANG_FLAGS rỗng
+          # lúc chạy defconfig -> "this assembler is not supported"). Gỡ ra.
+          sed -i '/^CC := scripts\/basic\/cc-wrapper \$(CC)/d' Makefile
+          if grep -n 'cc-wrapper' Makefile; then echo "::error::cc-wrapper vẫn còn trong Makefile"; exit 1; fi
+
           read -r BASE FRAGS <<< "$DEFCONFIG"
           MK="make O=out ARCH=arm64 LLVM=$LLVM_ARG LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           $MK "$BASE"
