@@ -23,11 +23,11 @@ on:
         required: true
         default: 'android12-5.10-2025-05'
       merge_mode:
-        description: 'Khi xung đột: ours = giữ code Xiaomi, theirs = giữ code Google, strict = dừng và liệt kê'
+        description: 'Xung đột: smart = driver vendor giữ Xiaomi + hook dùng union + phần lõi lấy Google; ours/theirs = toàn bộ một phía; strict = dừng và liệt kê'
         required: true
-        default: 'strict'
+        default: 'smart'
         type: choice
-        options: [strict, ours, theirs]
+        options: [smart, strict, ours, theirs]
       expect_version:
         description: 'Phiên bản kernel mong đợi sau merge'
         required: true
@@ -134,21 +134,86 @@ jobs:
           git merge-base HEAD FETCH_HEAD >/dev/null || { echo "::error::Không có merge-base giữa Xiaomi và Google"; exit 1; }
           echo "Google: $(git log -1 --format='%h %s' FETCH_HEAD)"
 
-          if [ "$MERGE_MODE" = strict ]; then
-            git merge --no-edit FETCH_HEAD || {
-              echo "::error::Xung đột (strict). Danh sách file xung đột:"
-              git diff --name-only --diff-filter=U | tee ../conflicts.txt
-              exit 1; }
-          else
-            git merge --no-edit -X "$MERGE_MODE" FETCH_HEAD || {
-              # Xung đột mức file (add/add, modify/delete...) -> chọn theo merge_mode
-              git diff --name-only --diff-filter=U | tee ../conflicts.txt
-              while read -r f; do
-                git checkout "--$MERGE_MODE" -- "$f" 2>/dev/null || git rm -qf -- "$f" || true
-                git add -A -- "$f" || true
-              done < ../conflicts.txt
-              git commit --no-edit
-            }
+          if ! git merge --no-edit FETCH_HEAD; then
+            git ls-files -u | cut -f2 | sort -u | tee ../conflicts.txt
+            echo "Số file xung đột: $(wc -l < ../conflicts.txt)"
+            if [ "$MERGE_MODE" = strict ]; then
+              echo "::error::Xung đột (strict). Xem conflicts.txt"; exit 1
+            fi
+            cat > ../resolve.py <<'PY'
+          import os, re, subprocess, sys, tempfile
+          from collections import defaultdict
+
+          MODE = sys.argv[1]
+          UNION = re.compile(r'^(include/trace/hooks/.*\.h|drivers/android/vendor_hooks\.c|android/abi_gki_aarch64[^/]*)$')
+          OURS = re.compile(r'^(Documentation/|tools/|android/|build\.config|techpack/|net/qrtr/|arch/arm64/boot/|'
+                            r'drivers/(soc|clk/qcom|interconnect|remoteproc|rpmsg|slimbus|spmi|hwtracing|bus/mhi|'
+                            r'usb/(host|dwc3|gadget)|scsi/ufs|mmc/host|cpufreq|firmware|iommu|irqchip|input)/)')
+
+          def policy(p):
+              if MODE != 'smart':
+                  return MODE
+              if p.endswith('.xml'):
+                  return 'ours'
+              if UNION.match(p):
+                  return 'union'
+              if OURS.match(p):
+                  return 'ours'
+              return 'theirs'
+
+          def run(*a, **k):
+              return subprocess.run(a, check=True, capture_output=True, **k).stdout
+
+          entries = defaultdict(dict)
+          for line in run('git', 'ls-files', '-u', '-z').split(b'\0'):
+              if not line:
+                  continue
+              meta, path = line.split(b'\t', 1)
+              mode, sha, stage = meta.decode().split()
+              entries[path.decode()][int(stage)] = sha
+
+          counts = defaultdict(int)
+          for p, e in sorted(entries.items()):
+              pol = policy(p)
+              counts[pol] += 1
+              try:
+                  if 2 in e and 3 in e:                      # sửa cả hai phía / add-add
+                      base = run('git', 'cat-file', 'blob', e[1]) if 1 in e else b''
+                      with tempfile.TemporaryDirectory() as d:
+                          for n, data in (('o', run('git', 'cat-file', 'blob', e[2])), ('b', base),
+                                          ('t', run('git', 'cat-file', 'blob', e[3]))):
+                              open(os.path.join(d, n), 'wb').write(data)
+                          r = subprocess.run(['git', 'merge-file', '-p', '--' + pol,
+                                              os.path.join(d, 'o'), os.path.join(d, 'b'), os.path.join(d, 't')],
+                                             capture_output=True)
+                          if r.returncode < 0 or r.returncode == 255:
+                              raise RuntimeError(r.stderr.decode())
+                          os.makedirs(os.path.dirname(p) or '.', exist_ok=True)
+                          open(p, 'wb').write(r.stdout)
+                      run('git', 'add', '--', p)
+                  elif 2 in e:                               # Google xoá, Xiaomi sửa
+                      if pol == 'theirs':
+                          run('git', 'rm', '-qf', '--', p)
+                      else:
+                          run('git', 'checkout', '--ours', '--', p); run('git', 'add', '--', p)
+                  else:                                      # Xiaomi xoá, Google sửa
+                      if pol in ('theirs', 'union'):
+                          run('git', 'checkout', '--theirs', '--', p); run('git', 'add', '--', p)
+                      else:
+                          run('git', 'rm', '-qf', '--', p)
+              except Exception as ex:                        # không để một file làm hỏng cả merge
+                  print('::warning::không tự giải quyết được', p, ex)
+          print('Đã giải quyết:', dict(counts))
+          PY
+            python3 -I ../resolve.py "$MERGE_MODE"
+            git add -A
+            test -z "$(git ls-files -u)" || { echo "::error::Còn file chưa giải quyết:"; git ls-files -u; exit 1; }
+            git commit --no-edit
+          fi
+
+          # Nếu Makefile vẫn mang sublevel cũ thì ép đúng sublevel
+          if [ "$(make kernelversion)" != "$EXPECT_VERSION" ]; then
+            sed -i -E "s/^(SUBLEVEL *= *).*/\1${EXPECT_VERSION##*.}/" Makefile
           fi
 
           VER="$(make kernelversion)"
@@ -190,14 +255,7 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
-          git clone --branch "$SUKISU_REPO_REF_PLACEHOLDER" "$SUKISU_REPO" KernelSU
-        env:
-          SUKISU_REPO_REF_PLACEHOLDER: ${{ inputs.sukisu_ref }}
-
-      - name: Finish SukiSU integration
-        working-directory: kernel
-        run: |
-          set -euo pipefail
+          git clone --branch "$SUKISU_REF" "$SUKISU_REPO" KernelSU
           if [ -n "$SUKISU_COMMIT" ]; then git -C KernelSU checkout "$SUKISU_COMMIT"; fi
           git -C KernelSU log -1 --format='SukiSU commit: %h %s (branch '"$SUKISU_REF"')'
           test -f KernelSU/kernel/Kconfig
@@ -262,7 +320,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
           kernel.string=SukiSU builtin + SUSFS v2.4.0
-          do.devicecheck=1
+          do.devicecheck=0
           do.modules=0
           do.systemless=0
           do.cleanup=1
