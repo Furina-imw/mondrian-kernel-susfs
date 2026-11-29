@@ -57,10 +57,22 @@ on:
         description: 'Commit SukiSU cần ghim (trống = mới nhất của nhánh)'
         required: false
         default: ''
+      boot_img_url:
+        description: 'Tuỳ chọn: URL boot.img gốc (hoặc .gz) để đóng thành boot.img mới. Trống = dùng stock/boot.img(.gz) trong repo'
+        required: false
+        default: ''
       clang_version:
         description: 'Phiên bản clang cài bằng apt (bỏ qua nếu điền clang_url)'
         required: true
         default: '18'
+      os_version:
+        description: 'os_version ghi vào boot.img (Android của ROM đang chạy)'
+        required: true
+        default: '16.0.0'
+      os_patch_level:
+        description: 'os_patch_level ghi vào boot.img (YYYY-MM)'
+        required: true
+        default: '2025-11'
       clang_url:
         description: 'Tuỳ chọn: URL tarball clang riêng (để trống = dùng clang của apt)'
         required: false
@@ -84,13 +96,21 @@ env:
   SUKISU_REF: ${{ inputs.sukisu_ref || 'builtin-new' }}
   SUKISU_COMMIT: ${{ inputs.sukisu_commit }}
   CLANG_VERSION: ${{ inputs.clang_version || '18' }}
+  BOOT_IMG_URL: ${{ inputs.boot_img_url }}
   CLANG_URL: ${{ inputs.clang_url }}
+  OS_VERSION: ${{ inputs.os_version || '16.0.0' }}
+  OS_PATCH_LEVEL: ${{ inputs.os_patch_level || '2025-11' }}
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
@@ -281,6 +301,59 @@ jobs:
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '$i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           tail -3 drivers/Kconfig; tail -2 drivers/Makefile
 
+      - name: Dedupe vendor hooks (do merge union)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import glob, re
+
+          HOOK = re.compile(r'^[ \t]*DECLARE_(?:RESTRICTED_)?HOOK\s*\(\s*(\w+)', re.M)
+
+          def dedupe_header(path):
+              s = open(path, errors='ignore').read()
+              seen, out, i, removed = set(), [], 0, []
+              while True:
+                  m = HOOK.search(s, i)
+                  if not m:
+                      out.append(s[i:]); break
+                  # tìm ngoặc đóng khớp rồi dấu ';'
+                  j, depth = s.index('(', m.start()), 0
+                  while True:
+                      c = s[j]
+                      depth += (c == '(') - (c == ')')
+                      j += 1
+                      if depth == 0: break
+                  k = j
+                  while k < len(s) and s[k] in ' \t': k += 1
+                  end = k + 1 if k < len(s) and s[k] == ';' else j
+                  name = m.group(1)
+                  if name in seen:
+                      out.append(s[i:m.start()]); removed.append(name)
+                  else:
+                      seen.add(name); out.append(s[i:end])
+                  i = end
+              if removed:
+                  open(path, 'w').write(''.join(out))
+                  print('dedupe', path, '->', ', '.join(removed))
+
+          def dedupe_lines(path, prefixes):
+              lines = open(path, errors='ignore').read().split('\n')
+              seen, keep, dup = set(), [], 0
+              for l in lines:
+                  if l.startswith(prefixes):
+                      if l in seen: dup += 1; continue
+                      seen.add(l)
+                  keep.append(l)
+              if dup:
+                  open(path, 'w').write('\n'.join(keep)); print('dedupe', path, '->', dup, 'dòng')
+
+          for f in sorted(glob.glob('include/trace/hooks/*.h')):
+              if not f.endswith('vendor_hooks.h'):
+                  dedupe_header(f)
+          dedupe_lines('drivers/android/vendor_hooks.c', ('EXPORT_TRACEPOINT_SYMBOL_GPL(', '#include <trace/hooks/'))
+          PY
+
       - name: Configure
         working-directory: kernel
         run: |
@@ -349,15 +422,35 @@ jobs:
       - name: Build
         working-directory: kernel
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export CCACHE_DIR="$HOME/.ccache" KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=github
           ccache -M 3G
-          make -j"$(nproc)" O=out ARCH=arm64 LLVM="$LLVM_ARG" LLVM_IAS=1 \
+          # -k: build tiếp khi có lỗi để thấy toàn bộ lỗi trong một lần chạy
+          make -k -j"$(nproc)" O=out ARCH=arm64 LLVM="$LLVM_ARG" LLVM_IAS=1 \
             CC="ccache $CLANG_BIN" \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             Image 2>&1 | tee ../build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "=================== TỔNG HỢP LỖI ==================="
+            grep -E 'error:|undefined (reference|symbol)|\*\*\* \[' ../build.log | sed -E 's/^[0-9T:.-]+Z //' | sort | uniq -c | sort -rn | head -80
+            exit "$rc"
+          fi
           ls -lh out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+
+      - name: Make boot.img (fastboot boot)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg mkbootimg
+          IMG=kernel/out/arch/arm64/boot/Image
+          gzip -n -9 -c "$IMG" > Image.gz
+          lz4 -f -l -12 --favor-decSpeed "$IMG" Image.lz4
+          for v in raw:"$IMG" gz:Image.gz lz4:Image.lz4; do
+            python3 mkbootimg/mkbootimg.py --header_version 4 --kernel "${v#*:}" \
+              --os_version "$OS_VERSION" --os_patch_level "$OS_PATCH_LEVEL" -o "boot-${v%%:*}.img"
+          done
+          ls -lh boot-*.img
 
       - name: Package (AnyKernel3)
         run: |
@@ -389,6 +482,53 @@ jobs:
           EOF
           cd ak3 && zip -r9 "../Kernel-SukiSU-SUSFS2.4.0-$(date +%Y%m%d).zip" . -x '*.md'
 
+      - name: Build boot.img (từ boot gốc)
+        run: |
+          set -euo pipefail
+          mkdir -p stock
+          if [ -n "$BOOT_IMG_URL" ]; then
+            curl -fL "$BOOT_IMG_URL" -o stock/in
+          elif [ -f repo/stock/boot.img ]; then cp repo/stock/boot.img stock/in
+          elif [ -f repo/stock/boot.img.gz ]; then cp repo/stock/boot.img.gz stock/in
+          else
+            echo "::warning::Không có boot gốc (repo/stock/boot.img[.gz] hoặc boot_img_url) -> bỏ qua boot.img, chỉ có zip AnyKernel3"
+            exit 0
+          fi
+          if [ "$(head -c2 stock/in | xxd -p)" = "1f8b" ]; then gunzip -c stock/in > stock/boot.img; else mv stock/in stock/boot.img; fi
+          cat > mkboot.py <<'PY'
+          import gzip, struct, subprocess, sys
+          stock, image, out = sys.argv[1:4]
+          d = open(stock, 'rb').read()
+          if d[:8] != b'ANDROID!':
+              sys.exit('không phải boot.img (thiếu ANDROID!)')
+          ksz, rsz, osv, hsz = struct.unpack_from('<4I', d, 8)
+          hv = struct.unpack_from('<I', d, 40)[0]
+          print('boot header v%d, kernel %d B, ramdisk %d B' % (hv, ksz, rsz))
+          if hv not in (3, 4):
+              sys.exit('chỉ hỗ trợ boot header v3/v4 (GKI)')
+          PAGE = 4096
+          pad = lambda n: (n + PAGE - 1) // PAGE * PAGE
+          old = d[PAGE:PAGE + ksz]
+          ramdisk = d[PAGE + pad(ksz):PAGE + pad(ksz) + rsz]
+          img = open(image, 'rb').read()
+          if old[:2] == b'\x1f\x8b':
+              k = gzip.compress(img, 9, mtime=0); fmt = 'gzip'
+          elif old[:4] == bytes.fromhex('02214c18'):
+              k = subprocess.run(['lz4', '-l', '-12', '--favor-decSpeed', '-c'], input=img, capture_output=True, check=True).stdout; fmt = 'lz4-legacy'
+          else:
+              k = img; fmt = 'raw'
+          print('kernel format:', fmt, '->', len(k), 'B')
+          hdr = bytearray(d[:PAGE])
+          struct.pack_into('<I', hdr, 8, len(k))
+          if hv == 4:
+              struct.pack_into('<I', hdr, 1580, 0)   # bỏ boot signature (sẽ không còn hợp lệ)
+          body = bytes(hdr) + k + b'\0' * (pad(len(k)) - len(k)) + ramdisk + b'\0' * (pad(rsz) - rsz)
+          open(out, 'wb').write(body)
+          print('đã ghi', out, len(body), 'B')
+          PY
+          python3 -I mkboot.py stock/boot.img kernel/out/arch/arm64/boot/Image boot-new.img
+          ls -lh boot-new.img
+
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -397,6 +537,7 @@ jobs:
           if-no-files-found: ignore
           path: |
             Kernel-*.zip
+            boot-*.img
             kernel/out/arch/arm64/boot/Image
             build.log
             conflicts.txt
