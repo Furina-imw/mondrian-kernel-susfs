@@ -285,17 +285,30 @@ jobs:
           zip -r9 "$KERNEL_NAME-AnyKernel3.zip" AnyKernel3
 
       # ---------- 12. Repack boot.img stock bằng magiskboot (khuyến nghị) ----------
+      # LƯU Ý QUAN TRỌNG: GitHub KHÔNG cho phép context `secrets` trong điều kiện
+      # `if:` (báo "Unrecognized named-value: 'secrets'" ngay khi commit file).
+      # Vì vậy secret được đọc qua `env` của step này; step luôn chạy và tự bỏ
+      # qua (kèm thông báo trong log) khi chưa đặt secret BOOTIMG_URL.
       - name: Repack boot.img stock
-        if: ${{ secrets.BOOTIMG_URL != '' }}
+        id: repack
+        env:
+          BOOTIMG_URL: ${{ secrets.BOOTIMG_URL }}
         run: |
           set -e
+          # loại bỏ khoảng trắng/dòng mới dư do copy-paste giá trị secret
+          BOOTIMG_URL="$(printf '%s' "${BOOTIMG_URL:-}" | tr -d '[:space:]')"
+          if [ -z "$BOOTIMG_URL" ]; then
+            echo "[i] Chưa đặt secret BOOTIMG_URL -> bỏ qua repack boot.img (artifact chỉ còn AnyKernel3.zip)."
+            echo "done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           APK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
                     | grep -oP '"browser_download_url":\s*"\K[^"]*Magisk-v[^"]*\.apk' | head -1)
           curl -fsSL "$APK_URL" -o magisk.apk
           unzip -o -j magisk.apk 'lib/arm64-v8a/libmagiskboot.so' -d mb
           chmod +x mb/libmagiskboot.so
           MB=mb/libmagiskboot.so
-          curl -fsSL "${{ secrets.BOOTIMG_URL }}" -o stock-boot.img
+          curl -fsSL "$BOOTIMG_URL" -o stock-boot.img
           # Unpack: magiskboot tự giải nén kernel stock và tách dtb đuôi (kernel_dtb)
           "$MB" unpack stock-boot.img
           # Thay kernel bằng Image CHƯA NÉN — repack tự nén lại đúng format gốc,
@@ -323,6 +336,7 @@ jobs:
           truncate -s "$TARGET_SIZE" custom-boot.img
           sha1sum custom-boot.img | tee custom-boot.img.sha1
           stat -c "[OK] boot.img cuối: %n = %s bytes" custom-boot.img
+          echo "done=true" >> "$GITHUB_OUTPUT"
 
       # ---------- 13. Upload artifacts (cả khi FAIL, để lấy log) ----------
       - name: Upload artifacts
@@ -336,9 +350,9 @@ jobs:
             kernel/build.log
           if-no-files-found: warn
 
-      # ---------- 14. Upload boot.img repack (chỉ khi có secret BOOTIMG_URL) ----------
+      # ---------- 14. Upload boot.img repack (chỉ khi bước repack thành công) ----------
       - name: Upload boot.img
-        if: ${{ !cancelled() && secrets.BOOTIMG_URL != '' }}
+        if: ${{ !cancelled() && steps.repack.outputs.done == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.KERNEL_NAME }}-bootimg-${{ github.run_number }}
@@ -355,7 +369,7 @@ jobs:
           files: ${{ env.KERNEL_NAME }}-AnyKernel3.zip
 
       - name: Release (boot.img)
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BOOTIMG_URL != '' }}
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && steps.repack.outputs.done == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           files: |
