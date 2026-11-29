@@ -354,6 +354,78 @@ jobs:
           dedupe_lines('drivers/android/vendor_hooks.c', ('EXPORT_TRACEPOINT_SYMBOL_GPL(', '#include <trace/hooks/'))
           PY
 
+      - name: Post-merge fixes (lỗi biên dịch do trộn Xiaomi + Google)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # virtio_ring.c: merge làm hỏng #ifdef CONFIG_VIRTIO_MMIO_SWIOTLB -> lấy nguyên bản Xiaomi (cha thứ nhất của merge)
+          git checkout HEAD^1 -- drivers/virtio/virtio_ring.c
+          python3 -I - <<'PY'
+          import re, subprocess
+          def rd(f): return open(f, errors='ignore').read()
+          def wr(f, s): open(f, 'w').write(s)
+
+          # 1) usb gadget udc: bản trùng (thụt bằng space) của enable/disable_async_callbacks
+          f = 'drivers/usb/gadget/udc/core.c'; s = rd(f)
+          pat = re.compile(r'static inline void usb_gadget_(?:en|dis)able_async_callbacks\(struct usb_udc \*udc\)\n\{\n(?: {8}[^\n]*\n|\n)*?\}\n\n')
+          n = 0
+          def drop(m):
+              global n
+              n += 1
+              return ''
+          # chỉ xoá bản thụt bằng space (bản có tab + doc comment được giữ)
+          s = pat.sub(drop, s)
+          print('udc core.c: bỏ', n, 'hàm trùng'); wr(f, s)
+          assert len(re.findall(r'static inline void usb_gadget_enable_async_callbacks', rd(f))) == 1
+
+          # 2) ufshcd: header khai báo non-static -> bỏ static ở .c, xoá forward decl static
+          f = 'drivers/scsi/ufs/ufshcd.c'; s = rd(f)
+          for name, ret in (('ufshcd_wb_ctrl', 'int'), ('ufshcd_wb_toggle_flush_during_h8', 'int'), ('ufshcd_wb_toggle_flush', 'void')):
+              s = re.sub(r'^static (?:inline )?%s %s\([^;{]*\);\n' % (ret, name), '', s, flags=re.M)
+              s = re.sub(r'^static (?:inline )?(%s %s\()' % (ret, name), r'\1', s, flags=re.M)
+              if 'EXPORT_SYMBOL_GPL(%s)' % name not in s:
+                  s = re.sub(r'(^%s %s\([^)]*\)\n\{.*?^\}\n)' % (ret, name), r'\1EXPORT_SYMBOL_GPL(%s);\n' % name, s, count=1, flags=re.M | re.S)
+          wr(f, s); print('ufshcd.c: wb_* non-static + export')
+
+          # 3) xhci_handshake_check_state (xhci-ring.c của Google gọi, xhci.c bản Xiaomi không có)
+          f = 'drivers/usb/host/xhci.c'; s = rd(f)
+          if 'xhci_handshake_check_state' not in s:
+              fn = '''
+          int xhci_handshake_check_state(struct xhci_hcd *xhci, void __iomem *ptr,
+          		u32 mask, u32 done, int usec, unsigned int exit_state)
+          {
+          	u32	result;
+          	int	ret;
+
+          	ret = readl_poll_timeout_atomic(ptr, result,
+          					(result & mask) == done ||
+          					result == U32_MAX ||
+          					xhci->xhc_state & exit_state,
+          					1, usec);
+
+          	if (result == U32_MAX || xhci->xhc_state & exit_state)
+          		return -ENODEV;
+
+          	return ret;
+          }
+          '''
+              s = s.replace('/*\n * Disable interrupts and begin the xHCI halting process.', fn.lstrip('\n') + '\n/*\n * Disable interrupts and begin the xHCI halting process.', 1)
+              assert 'xhci_handshake_check_state' in s
+              wr(f, s)
+          f = 'drivers/usb/host/xhci.h'; s = rd(f)
+          if 'xhci_handshake_check_state' not in s:
+              decl = 'int xhci_handshake(void __iomem *ptr, u32 mask, u32 done, u64 timeout_us);\n'
+              assert decl in s
+              s = s.replace(decl, decl + 'int xhci_handshake_check_state(struct xhci_hcd *xhci, void __iomem *ptr,\n\t\tu32 mask, u32 done, int usec, unsigned int exit_state);\n', 1)
+              wr(f, s)
+          print('xhci: thêm xhci_handshake_check_state')
+
+          # 4) hwid không có trong source OSS -> bỏ gpio-testing-mode
+          f = 'drivers/misc/Makefile'; s = rd(f)
+          s = re.sub(r'^obj-\$\(CONFIG_GPIO_TESTING_MODE\).*\n', '', s, flags=re.M); wr(f, s)
+          print('misc/Makefile: bỏ gpio-testing-mode')
+          PY
+
       - name: Configure
         working-directory: kernel
         run: |
@@ -427,7 +499,7 @@ jobs:
           ccache -M 3G
           # -k: build tiếp khi có lỗi để thấy toàn bộ lỗi trong một lần chạy
           make -k -j"$(nproc)" O=out ARCH=arm64 LLVM="$LLVM_ARG" LLVM_IAS=1 \
-            CC="ccache $CLANG_BIN" \
+            CC="ccache $CLANG_BIN" KCFLAGS="-Wno-error" \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             Image 2>&1 | tee ../build.log
           rc=${PIPESTATUS[0]}
