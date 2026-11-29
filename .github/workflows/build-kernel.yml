@@ -4,6 +4,7 @@ name: Build kernel (SukiSU builtin + SUSFS)
 # Quy trình: clone kernel Xiaomi -> merge sublevel mới của Google (ACK) -> thêm SUSFS -> nhúng SukiSU -> build -> zip AnyKernel3.
 
 on:
+  push:
   workflow_dispatch:
     inputs:
       kernel_url:
@@ -65,20 +66,24 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: kernel-build
+  cancel-in-progress: true
+
 env:
-  KERNEL_URL: ${{ inputs.kernel_url }}
-  KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-  UPSTREAM_URL: ${{ inputs.upstream_url }}
-  UPSTREAM_REF: ${{ inputs.upstream_ref }}
-  MERGE_MODE: ${{ inputs.merge_mode }}
-  EXPECT_VERSION: ${{ inputs.expect_version }}
-  DEFCONFIG: ${{ inputs.defconfig }}
-  SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+  KERNEL_URL: ${{ inputs.kernel_url || 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git' }}
+  KERNEL_BRANCH: ${{ inputs.kernel_branch || 'mondrian-s-oss' }}
+  UPSTREAM_URL: ${{ inputs.upstream_url || 'https://android.googlesource.com/kernel/common' }}
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'android12-5.10-2025-05_r9' }}
+  MERGE_MODE: ${{ inputs.merge_mode || 'smart' }}
+  EXPECT_VERSION: ${{ inputs.expect_version || '5.10.236' }}
+  DEFCONFIG: ${{ inputs.defconfig || 'gki_defconfig vendor/mondrian_GKI.config' }}
+  SUSFS_BRANCH: ${{ inputs.susfs_branch || 'gki-android12-5.10' }}
   SUSFS_REF: ${{ inputs.susfs_ref }}
-  SUKISU_REPO: ${{ inputs.sukisu_repo }}
-  SUKISU_REF: ${{ inputs.sukisu_ref }}
+  SUKISU_REPO: ${{ inputs.sukisu_repo || 'https://github.com/SukiSU-Ultra/SukiSU-Ultra.git' }}
+  SUKISU_REF: ${{ inputs.sukisu_ref || 'builtin-new' }}
   SUKISU_COMMIT: ${{ inputs.sukisu_commit }}
-  CLANG_VERSION: ${{ inputs.clang_version }}
+  CLANG_VERSION: ${{ inputs.clang_version || '18' }}
   CLANG_URL: ${{ inputs.clang_url }}
 
 jobs:
@@ -284,6 +289,37 @@ jobs:
           # lúc chạy defconfig -> "this assembler is not supported"). Gỡ ra.
           sed -i '/^CC := scripts\/basic\/cc-wrapper \$(CC)/d' Makefile
           if grep -n 'cc-wrapper' Makefile; then echo "::error::cc-wrapper vẫn còn trong Makefile"; exit 1; fi
+
+          # Source OSS của Xiaomi thiếu vài thư mục (drivers/misc/hwid, plaid, ...) nhưng Kconfig/Makefile vẫn trỏ tới -> gỡ các dòng đó
+          python3 -I - <<'PY'
+          import os, re, subprocess
+          def tracked(*pats):
+              return subprocess.run(['git', 'ls-files', '--', *pats], capture_output=True, text=True).stdout.split()
+          for f in tracked('*Kconfig*'):
+              if f.startswith(('scripts/', 'tools/', 'Documentation/')): continue
+              try: lines = open(f, errors='ignore').read().split('\n')
+              except OSError: continue
+              keep = []
+              for l in lines:
+                  m = re.match(r'^\s*source\s+"([^"$]+)"', l)
+                  if m and not os.path.exists(m.group(1)):
+                      print('prune Kconfig', f, '->', m.group(1)); continue
+                  keep.append(l)
+              if len(keep) != len(lines): open(f, 'w').write('\n'.join(keep))
+          pat = re.compile(r'^\s*obj-[^\s=+:]*\s*[:+]?=\s*((?:[\w.\-/]+/\s*)+)$')
+          for f in tracked('*Makefile*', '*Kbuild*'):
+              if f.startswith(('scripts/', 'tools/', 'Documentation/')): continue
+              d = os.path.dirname(f)
+              try: lines = open(f, errors='ignore').read().split('\n')
+              except OSError: continue
+              keep = []
+              for l in lines:
+                  m = pat.match(l)
+                  if m and all(not os.path.isdir(os.path.join(d, t)) for t in m.group(1).split()):
+                      print('prune Makefile', f, '->', l.strip()); continue
+                  keep.append(l)
+              if len(keep) != len(lines): open(f, 'w').write('\n'.join(keep))
+          PY
 
           read -r BASE FRAGS <<< "$DEFCONFIG"
           MK="make O=out ARCH=arm64 LLVM=$LLVM_ARG LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
