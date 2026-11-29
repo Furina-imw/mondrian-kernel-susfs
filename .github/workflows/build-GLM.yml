@@ -1,0 +1,363 @@
+# =============================================================================
+# ONE-SHOT: Build kernel Mondrian (5.10.81 stock -> 5.10.236) + SukiSU + SUSFS v2.4.0
+# =============================================================================
+# ĐÃ ĐIỀN SẴN CHO: Mondrian = POCO F5 Pro / Redmi K60 (SM8475, GKI android12-5.10)
+#   - tag source "mondrian-s-oss" trên MiCode (Makefile: SUBLEVEL = 81, đã kiểm chứng)
+#   - defconfig = gki_defconfig + fragment vendor/mondrian_GKI.config
+#     (đúng như build.config.msm.gki của Xiaomi: variant "gki" = kernel shipped)
+#   - vermagic đích: 5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284
+#   - boot header v3 / page 4096 (theo build.config.msm.mondrian)
+#   - boot.img được pad về đúng 192MB như stock (BOOTIMG_SIZE)
+#
+# CHẠY 1 LẦN DUY NHẤT là ra kernel. Pipeline tự làm TẤT CẢ:
+#   clone source stock 5.10.81 -> nâng sublevel 81->236 (stable patches kernel.org)
+#   -> tích hợp SukiSU built-in -> tích hợp SUSFS v2.4.0 -> build -> đóng gói.
+#
+# CÁCH DÙNG:
+#   1. Tạo repo riêng, copy vào đó: file này (.github/workflows/build.yml)
+#      và sublevel-upgrade.sh (đặt ở gốc repo, cùng cấp với .github).
+#   2. (Máy khác Mondrian: sửa khối env [1] bên dưới cho đúng máy.)
+#   3. (Khuyến nghị) Thêm Repository secret: BOOTIMG_URL = link boot.img stock
+#      của firmware đang chạy (tách từ rom HyperOS bằng payload-dumper-go)
+#      -> CI repack boot.img, flash trực tiếp, an toàn nhất.
+#   4. Tab Actions -> "Build kernel one-shot" -> Run workflow.
+#
+# VỀ RAM CỦA RUNNER: ubuntu-latest chỉ có 4 CPU / 16GB RAM và KHÔNG có swap.
+# Defconfig của Mondrian bật CONFIG_LTO_CLANG_FULL=y + DEBUG_INFO=y nên đỉnh
+# tiêu thụ RAM rơi đúng lúc lld link vmlinux (dễ 8-14GB, đủ để runner OOM-kill
+# job). Bước 1 vì vậy bật zram-swap 32GB (2:1 so với RAM, nén zstd ~3:1, ưu
+# tiên cao) — swap zram gần nhanh bằng RAM nên gần như không làm chậm build
+# nhưng loại bỏ nguy cơ OOM. Muốn cao hơn nữa: sửa ZRAM_SIZE trong khối env [2]
+# (ví dụ 48G = 3:1).
+#
+# THỜI GIAN ƯỚC TÍNH: 60-120 phút (nâng sublevel ~10-20 phút + build ~40-80 phút)
+# =============================================================================
+name: Build kernel Mondrian one-shot (5.10.81 -> 5.10.236 + SukiSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "Branch/tag source (bỏ trống = dùng biến KERNEL_REF trong env)"
+        required: false
+        default: ""
+      max_rejects:
+        description: "Số hunk reject tối đa được bỏ qua khi nâng sublevel (0 = cấm tuyệt đối)"
+        required: false
+        default: "15"
+  push:
+    branches: [ "main" ]
+
+env:
+  # ==== [1] ĐÃ ĐIỀN SẴN CHO MONDRIAN — máy khác thì sửa các dòng sau ==========
+  KERNEL_URL: "https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git"
+  KERNEL_REF: "mondrian-s-oss"                       # tag Mondrian trên MiCode (SUBLEVEL=81)
+  TARGET_SUBLEVEL: "236"                             # sublevel ROM đang chạy (uname -r)
+  DEFCONFIG: "vendor/mondrian_GKI.config"            # fragment GKI (variant gki = kernel stock)
+  DEFCONFIG_BASE: "gki_defconfig"                    # base trước khi merge fragment
+  EXPECTED_UNAME_R: "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284"  # uname -r Mondrian
+  GKI_VARIANT: "gki-android12-5.10"  # android12-5.10 -> gki-android12-5.10
+                                     # android13-5.10 -> gki-android13-5.10 (xem uname -r)
+  BOOTIMG_SIZE: "192M"   # dung lượng boot.img stock / boot partition Mondrian
+                         # ("auto" = dùng đúng dung lượng boot.img stock tải về)
+  # ==== [2] RAM/ZRAM CỦA RUNNER (mặc định hợp lý, chỉ sửa khi hiểu rõ) =======
+  ZRAM_SIZE: "32G"   # runner 16GB RAM, không có swap -> zram 32GB (2:1), nén zstd
+  JOBS: "auto"       # "auto" = -j theo số CPU; nếu vẫn OOM hiếm hoi thì thử "2"
+  # ==========================================================================
+  ARCH: arm64
+  CLANG_URL: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz"
+  SUKISU_URL: "https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
+  SUKISU_REF: "builtin-new"           # branch SukiSU tích hợp sẵn SUSFS + inline hooks
+  SUSFS_URL: "https://gitlab.com/simonpunk/susfs4ksu.git"
+  SUSFS_REF: "gki-android12-5.10"     # branch SUSFS v2.4.0 — phải khớp GKI_VARIANT
+  ANYKERNEL_URL: "https://github.com/osm0sis/AnyKernel3.git"
+  KERNEL_NAME: "Mondrian-5.10.236-sukisu-susfs"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # ---------- 0. Checkout repo chứa workflow + sublevel-upgrade.sh ----------
+      - name: Checkout repo build
+        uses: actions/checkout@v4
+
+      # ---------- 1. Bật zram-swap 32GB (2:1) — chống OOM khi build ----------
+      # ubuntu-latest: 4 CPU / 16GB RAM / KHÔNG swap. Mondrian bật
+      # CONFIG_LTO_CLANG_FULL=y + DEBUG_INFO=y nên đỉnh tiêu thụ RAM của
+      # build là lúc lld link vmlinux (8-14GB) -> thiếu swap là
+      # runner OOM-kill job giữa chừng. zram nén zstd (~3:1): 32GB zram chỉ
+      # chiếm ~1/3 RAM thật theo lượng đã swap, nhưng cho compiler không gian
+      # "ảo" gấp đôi trở lên. zram gần nhanh bằng RAM nên swap sớm không chậm.
+      - name: Bật zram-swap cho runner
+        run: |
+          set -e
+          sudo modprobe zram 2>/dev/null || true
+          if [ -e /sys/block/zram0 ]; then
+            # chọn thuật toán nén (zstd > lz4 > mặc định), PHẢI đặt trước disksize
+            if ! echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1; then
+              echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+            fi
+            echo -n "[i] Thuật toán nén zram: "; cat /sys/block/zram0/comp_algorithm
+            echo "$ZRAM_SIZE" | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0 >/dev/null
+            sudo swapon -p 100 /dev/zram0
+            echo "[OK] zram-swap $ZRAM_SIZE đã bật (ưu tiên 100)."
+          else
+            # fallback hiếm khi cần: runner không nạp được module zram
+            echo "[!] zram không khả dụng — tạo swapfile 8GB trên SSD (chậm hơn)."
+            AVAIL="$(df -BG --output=avail / | tail -1 | tr -dc '0-9')"
+            if [ "${AVAIL:-0}" -ge 10 ]; then
+              sudo fallocate -l 8G /swapfile
+              sudo chmod 600 /swapfile
+              sudo mkswap /swapfile >/dev/null
+              sudo swapon -p 10 /swapfile
+            else
+              echo "::warning::Không tạo được swap (hết chỗ đĩa) — build có thể OOM."
+            fi
+          fi
+          # zram nhanh như RAM -> thoải mái swap sớm; page-cluster=0 cho truy cập ngẫu nhiên
+          sudo sysctl -qw vm.swappiness=100 vm.page-cluster=0 2>/dev/null || true
+          free -h
+          swapon --show
+
+      # ---------- 2. Dependencies ----------
+      - name: Cài dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex cpio curl xz-utils zstd git ccache zip unzip \
+            libncurses-dev libssl-dev python3 python-is-python3
+
+      # ---------- 3. Toolchain: AOSP Clang r530567 (có lld, dùng LLVM=1) ----------
+      - name: Chuẩn bị Clang
+        run: |
+          mkdir -p "$HOME/clang"
+          curl -fsSL "$CLANG_URL" | tar -xz -C "$HOME/clang"
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          clang --version
+
+      # ---------- 4. Clone kernel source stock (5.10.81) ----------
+      - name: Clone kernel source
+        run: |
+          REF="${{ github.event.inputs.kernel_ref || env.KERNEL_REF }}"
+          git clone --depth 1 -b "$REF" "$KERNEL_URL" kernel
+          cd kernel && grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+
+      # ---------- 5. NÂNG SUBLEVEL 5.10.81 -> 5.10.236 (chạy 1 lần trong pipeline) ----------
+      - name: Nâng sublevel bằng stable patches kernel.org
+        run: |
+          cd kernel
+          MAXR="${{ github.event.inputs.max_rejects || '15' }}"
+          TOLERATE_REJECTS=1 FORCE_SUBLEVEL=1 SKIP_COMMIT=1 MAX_REJECTS="$MAXR" \
+            bash "$GITHUB_WORKSPACE/sublevel-upgrade.sh" "$TARGET_SUBLEVEL"
+          echo "===== TÓM TẮT REJECT (nếu có) ====="
+          cat .sublevel-logs/REJECTS.txt
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+
+      # ---------- 6. Tích hợp SukiSU built-in (branch builtin-new) ----------
+      # SukiSU builtin-new đã có sẵn toàn bộ code SUSFS phía driver
+      # -> KHÔNG áp 10_enable_susfs_for_ksu.patch (patch đó cho KernelSU gốc)
+      - name: Tích hợp SukiSU built-in
+        run: |
+          cd kernel
+          git clone --depth 1 -b "$SUKISU_REF" "$SUKISU_URL" KernelSU
+          cd drivers
+          ln -sf ../KernelSU/kernel kernelsu
+          grep -q "kernelsu" Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> Makefile
+          grep -q 'drivers/kernelsu/Kconfig' Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' Kconfig
+
+      # ---------- 7. Tích hợp SUSFS v2.4.0 ----------
+      - name: Tích hợp SUSFS v2.4.0
+        run: |
+          git clone --depth 1 -b "$SUSFS_REF" "$SUSFS_URL" "$HOME/susfs"
+          V=$(grep -oP '(?<=SUSFS_VERSION ")[^"]+' "$HOME/susfs/kernel_patches/include/linux/susfs.h")
+          echo "SUSFS: $V (branch $SUSFS_REF)"
+          cd "$GITHUB_WORKSPACE/kernel"
+          cp "$HOME/susfs/kernel_patches/fs/susfs.c" fs/
+          cp "$HOME/susfs/kernel_patches/include/linux/susfs.h" include/linux/
+          cp "$HOME/susfs/kernel_patches/include/linux/susfs_def.h" include/linux/
+          patch -p1 --no-backup-if-mismatch < "$HOME/susfs/kernel_patches/50_add_susfs_in_$GKI_VARIANT.patch"
+          find . -name '*.orig' -delete
+          if find . -name '*.rej' -not -path './.git/*' | grep -q .; then
+            echo "::error::Patch SUSFS có reject — xem file .rej trong log."
+            find . -name '*.rej' -not -path './.git/*'
+            exit 1
+          fi
+          grep -n "susfs" fs/Makefile
+
+      # ---------- 8. Defconfig + SukiSU/SUSFS + căn LOCALVERSION ----------
+      - name: Cấu hình kernel
+        run: |
+          cd kernel
+          # Đúng như build.config.msm.gki của Xiaomi: base gki_defconfig rồi
+          # merge fragment vendor/mondrian_GKI.config (variant "gki" = kernel
+          # shipped trên máy; consolidate/tuivm là biến thể khác, không dùng).
+          # Máy có defconfig cổ điển *_defconfig thì chỉ cần dòng case đầu.
+          case "$DEFCONFIG" in
+            *_defconfig)
+              make O=out ARCH=$ARCH LLVM=1 "$DEFCONFIG"
+              ;;
+            *)
+              make O=out ARCH=$ARCH LLVM=1 "$DEFCONFIG_BASE"
+              make O=out ARCH=$ARCH LLVM=1 "$DEFCONFIG"
+              ;;
+          esac
+          ./scripts/config --file out/.config \
+            -e KSU \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER \
+            -d KSU_SUSFS_ENABLE_LOG
+          # Tùy chọn KPM (module KPM của SukiSU): bỏ comment dòng dưới
+          # ./scripts/config --file out/.config -e KPM
+          # Nếu build OOM ở bước link DÙ đã có zram: bỏ comment dòng dưới
+          # (bỏ debug-info, giảm mạnh RAM lúc link; không ảnh hưởng vermagic):
+          # ./scripts/config --file out/.config -d DEBUG_INFO -d DEBUG_INFO_DWARF4
+          # Căn CONFIG_LOCALVERSION theo uname -r để vermagic khớp vendor modules
+          if [ -n "$EXPECTED_UNAME_R" ]; then
+            PREFIX="5.10.$TARGET_SUBLEVEL"
+            case "$EXPECTED_UNAME_R" in
+              "$PREFIX"*)
+                LV="${EXPECTED_UNAME_R#"$PREFIX"}"
+                ./scripts/config --file out/.config --set-str LOCALVERSION "$LV" -d LOCALVERSION_AUTO
+                echo "[i] CONFIG_LOCALVERSION=\"$LV\""
+                ;;
+              *)
+                echo "::error::EXPECTED_UNAME_R ($EXPECTED_UNAME_R) không bắt đầu bằng $PREFIX — kiểm tra lại."
+                exit 1
+                ;;
+            esac
+          else
+            echo "::warning::Chưa điền EXPECTED_UNAME_R — bỏ qua bước căn vermagic (KHÔNG khuyến nghị)."
+          fi
+          # Xóa .git để setlocalversion không tự thêm suffix lạ
+          rm -rf .git KernelSU/.git
+          make O=out ARCH=$ARCH LLVM=1 olddefconfig
+          grep -E "CONFIG_KSU(=|_SUSFS)" out/.config
+
+      # ---------- 9. CỔNG AN TOÀN: utsrelease phải khớp uname -r ----------
+      - name: Kiểm tra vermagic (utsrelease)
+        run: |
+          cd kernel
+          make O=out ARCH=$ARCH LLVM=1 prepare
+          REL=$(cut -d'"' -f2 out/include/generated/utsrelease.h)
+          echo "utsrelease: $REL"
+          if [ -n "$EXPECTED_UNAME_R" ] && [ "$REL" != "$EXPECTED_UNAME_R" ]; then
+            echo "::error::utsrelease ($REL) != uname -r trên máy ($EXPECTED_UNAME_R) -> vendor modules sẽ KHÔNG nạp. Kiểm tra CONFIG_LOCALVERSION."
+            exit 1
+          fi
+          echo "[OK] vermagic khớp"
+
+      # ---------- 10. Build (đã có zram-swap chống OOM lúc link) ----------
+      - name: Build kernel
+        run: |
+          set -o pipefail
+          cd kernel
+          if [ "$JOBS" = "auto" ] || [ -z "$JOBS" ]; then J="$(nproc)"; else J="$JOBS"; fi
+          echo "[i] make -j$J | swap hiện có:"; swapon --show
+          make -j"$J" O=out ARCH=$ARCH LLVM=1 Image Image.gz-dtb dtbs 2>&1 | tee build.log
+          echo "[i] RAM sau build:"; free -h
+          ls -la out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz-dtb 2>/dev/null || true
+          ls out/arch/arm64/boot/dts/**/*.dtb 2>/dev/null | head || true
+
+      # ---------- 11. Đóng gói AnyKernel3 ----------
+      - name: Đóng gói AnyKernel3
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 "$ANYKERNEL_URL" AnyKernel3
+          rm -f AnyKernel3/README.md AnyKernel3/Image
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/ 2>/dev/null \
+            || cp kernel/out/arch/arm64/boot/Image.gz AnyKernel3/ \
+            || cp kernel/out/arch/arm64/boot/Image AnyKernel3/
+          # CHÚ Ý: bắt buộc chỉnh AnyKernel3/anykernel.sh cho Mondrian (A/B):
+          #   block=auto /dev/block/bootdevice/by-name/boot ; is_slot_device=1
+          # Nên lấy sẵn anykernel.sh đã chỉnh từ kernel custom Mondrian khác.
+          zip -r9 "$KERNEL_NAME-AnyKernel3.zip" AnyKernel3
+
+      # ---------- 12. Repack boot.img stock bằng magiskboot (khuyến nghị) ----------
+      - name: Repack boot.img stock
+        if: ${{ secrets.BOOTIMG_URL != '' }}
+        run: |
+          set -e
+          APK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+                    | grep -oP '"browser_download_url":\s*"\K[^"]*Magisk-v[^"]*\.apk' | head -1)
+          curl -fsSL "$APK_URL" -o magisk.apk
+          unzip -o -j magisk.apk 'lib/arm64-v8a/libmagiskboot.so' -d mb
+          chmod +x mb/libmagiskboot.so
+          MB=mb/libmagiskboot.so
+          curl -fsSL "${{ secrets.BOOTIMG_URL }}" -o stock-boot.img
+          # Unpack: magiskboot tự giải nén kernel stock và tách dtb đuôi (kernel_dtb)
+          "$MB" unpack stock-boot.img
+          # Thay kernel bằng Image CHƯA NÉN — repack tự nén lại đúng format gốc,
+          # kernel_dtb gốc của firmware được ghép lại tự động.
+          cp -f kernel/out/arch/arm64/boot/Image kernel
+          "$MB" repack stock-boot.img custom-boot.img
+          # ---- Pad boot.img về đúng dung lượng gốc (Mondrian = 192MB) ----
+          # Boot v3 đọc section theo offset trong header nên phần đệm 0 ở cuối
+          # là vô hại; nhưng KHÔNG được để ảnh lớn hơn partition gốc.
+          if [ "$BOOTIMG_SIZE" = "auto" ]; then
+            TARGET_SIZE=$(stat -c %s stock-boot.img)
+          else
+            TARGET_SIZE=$(numfmt --from=iec "$BOOTIMG_SIZE")
+            STOCK_SIZE=$(stat -c %s stock-boot.img)
+            if [ "$STOCK_SIZE" != "$TARGET_SIZE" ]; then
+              echo "::warning::stock boot.img ($STOCK_SIZE bytes) khác BOOTIMG_SIZE ($TARGET_SIZE bytes) — cân nhắc đặt BOOTIMG_SIZE=auto."
+            fi
+          fi
+          CUR_SIZE=$(stat -c %s custom-boot.img)
+          echo "[i] boot.img sau repack: $CUR_SIZE bytes | đích: $TARGET_SIZE bytes"
+          if [ "$CUR_SIZE" -gt "$TARGET_SIZE" ]; then
+            echo "::error::boot.img ($CUR_SIZE bytes) VƯỢT quá dung lượng gốc ($TARGET_SIZE bytes) — không flash được. Giảm kích thước (vd: bỏ DEBUG_INFO) rồi build lại."
+            exit 1
+          fi
+          truncate -s "$TARGET_SIZE" custom-boot.img
+          sha1sum custom-boot.img | tee custom-boot.img.sha1
+          stat -c "[OK] boot.img cuối: %n = %s bytes" custom-boot.img
+
+      # ---------- 13. Upload artifacts (cả khi FAIL, để lấy log) ----------
+      - name: Upload artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.KERNEL_NAME }}-${{ github.run_number }}
+          path: |
+            ${{ github.workspace }}/${{ env.KERNEL_NAME }}-AnyKernel3.zip
+            kernel/.sublevel-logs/REJECTS.txt
+            kernel/build.log
+          if-no-files-found: warn
+
+      # ---------- 14. Upload boot.img repack (chỉ khi có secret BOOTIMG_URL) ----------
+      - name: Upload boot.img
+        if: ${{ !cancelled() && secrets.BOOTIMG_URL != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.KERNEL_NAME }}-bootimg-${{ github.run_number }}
+          path: |
+            custom-boot.img
+            custom-boot.img.sha1
+          if-no-files-found: warn
+
+      # ---------- 15. Release khi đẩy tag v* ----------
+      - name: Release (AnyKernel3)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.KERNEL_NAME }}-AnyKernel3.zip
+
+      - name: Release (boot.img)
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BOOTIMG_URL != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            custom-boot.img
+            custom-boot.img.sha1
