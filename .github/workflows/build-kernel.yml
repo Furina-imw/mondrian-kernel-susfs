@@ -17,11 +17,11 @@ on:
       upstream_url:
         description: 'Repo Google (ACK) để merge sublevel mới vào'
         required: true
-        default: 'https://github.com/aosp-mirror/kernel_common.git'
+        default: 'https://android.googlesource.com/kernel/common'
       upstream_ref:
-        description: 'Branch/tag Google. 5.10.236 = android12-5.10-2025-05'
+        description: 'Tag/branch Google (5.10.236). Mới nhất: tag android12-5.10-2025-05_r9; hoặc branch deprecated/android12-5.10-2025-05'
         required: true
-        default: 'android12-5.10-2025-05'
+        default: 'android12-5.10-2025-05_r9'
       merge_mode:
         description: 'Xung đột: smart = driver vendor giữ Xiaomi + hook dùng union + phần lõi lấy Google; ours/theirs = toàn bộ một phía; strict = dừng và liệt kê'
         required: true
@@ -114,9 +114,12 @@ jobs:
           else
             sudo apt-get install -y --no-install-recommends \
               "clang-$CLANG_VERSION" "lld-$CLANG_VERSION" "llvm-$CLANG_VERSION"
-            echo "LLVM_ARG=-$CLANG_VERSION"       >> "$GITHUB_ENV"
-            echo "CLANG_BIN=clang-$CLANG_VERSION" >> "$GITHUB_ENV"
-            "clang-$CLANG_VERSION" --version | head -1
+            # Kernel 5.10 không hỗ trợ LLVM=-18 -> dùng thư mục llvm-18 có tên không hậu tố (clang, ld.lld, llvm-ar...)
+            echo "/usr/lib/llvm-$CLANG_VERSION/bin" >> "$GITHUB_PATH"
+            echo "LLVM_ARG=1"      >> "$GITHUB_ENV"
+            echo "CLANG_BIN=clang" >> "$GITHUB_ENV"
+            "/usr/lib/llvm-$CLANG_VERSION/bin/clang" --version | head -1
+            ls "/usr/lib/llvm-$CLANG_VERSION/bin" | grep -E '^(clang|ld\.lld|llvm-(ar|nm|objcopy|objdump|readelf|strip))$' | tr '\n' ' '
           fi
 
       - name: Checkout Xiaomi kernel + merge Google sublevel
@@ -130,7 +133,12 @@ jobs:
           cd kernel
           echo "Xiaomi: $(make kernelversion)"
           git remote add google "$UPSTREAM_URL"
-          git fetch --no-tags google "$UPSTREAM_REF"
+          git ls-remote google "*${UPSTREAM_REF##*/}*" | head -20 || true
+          ok=0
+          for ref in "$UPSTREAM_REF" "deprecated/$UPSTREAM_REF"; do
+            if git fetch --no-tags google "$ref"; then ok=1; echo "Đã fetch: $ref"; break; fi
+          done
+          [ "$ok" = 1 ] || { echo "::error::Không fetch được upstream_ref ($UPSTREAM_REF) từ $UPSTREAM_URL"; exit 1; }
           git merge-base HEAD FETCH_HEAD >/dev/null || { echo "::error::Không có merge-base giữa Xiaomi và Google"; exit 1; }
           echo "Google: $(git log -1 --format='%h %s' FETCH_HEAD)"
 
